@@ -283,3 +283,27 @@ tbody tr[data-selected="true"] { background: var(--ember-wash); box-shadow: inse
     animation-iteration-count: 1 !important;
   }
 }
+
+/* radar-3: the evidence cover, verdict chips, bootstrap range bar and mini tables. */
+.evidence { padding: var(--s6) 0 var(--s5); border-bottom: 1px solid var(--line); display: grid; gap: var(--s5); }
+.evidence-head p { color: var(--faint); max-width: 78ch; margin-top: var(--s2); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--s3); }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: var(--round-sm); padding: var(--s3); display: grid; gap: 2px; }
+.tile span { color: var(--faint); font-size: 12px; }
+.tile b { font-family: var(--mono); font-size: 22px; font-weight: 600; color: var(--ember-deep); }
+.tile small { color: var(--faint); font-size: 12px; line-height: 1.45; }
+.evidence-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: var(--s5); }
+.readlist { margin: var(--s2) 0 0; padding-left: var(--s4); display: grid; gap: var(--s2); color: var(--faint); font-size: 13px; line-height: 1.55; }
+.readlist b { color: var(--ink); }
+table.mini { font-size: 12.5px; margin-top: var(--s2); }
+table.mini th, table.mini td { padding: var(--s1) var(--s2); }
+table.mini tr.kept td { background: var(--ember-wash); font-weight: 600; }
+.range { display: block; color: var(--faint); font-family: var(--mono); font-size: 11px; margin-top: 2px; }
+.verdict { display: inline-block; padding: 2px 8px; border-radius: 999px; font-family: var(--mono); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.v-farm { background: #e3f2e4; color: #14632a; }
+.v-marginal { background: var(--ember-wash); color: var(--ember-deep); }
+.v-skip { background: #f3e2e0; color: var(--down); }
+.integrity { margin-top: var(--s4); padding: var(--s5); display: grid; gap: var(--s3); }
+.rangebar { position: relative; height: 10px; border-radius: 5px; background: var(--line); margin: var(--s3) 0 var(--s1); }
+.rangebar .band { position: absolute; top: 0; height: 100%; border-radius: 5px; background: var(--ember); opacity: 0.45; }
+.rangebar .mark { position: absolute; top: -3px; width: 3px; height: 16px; border-radius: 2px; background: var(--ember-deep); }
