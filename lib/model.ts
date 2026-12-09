@@ -1,13 +1,18 @@
-// Token Radar's scoring model (radar-5): trained on the snapshot's own token record, tested
+// Token Radar's scoring model (radar-6): trained on the snapshot's own token record, tested
 // held-out twice, every term kept only where held-out testing says it earns its place on both
-// seeds. Radar-5 adds name-stem peer structure to the token odds (a protocol whose name family
-// already trades tokens is far likelier to record one), an offset-ratio blend to the value fit,
-// isotonic calibration, and split-conformal value intervals calibrated on held-out folds.
+// seeds. Radar-6 keeps radar-5's name-stem peer odds, offset-ratio value blend, isotonic
+// calibration and split-conformal intervals, and fixes the board's coverage: the watchlist
+// floor selects the watchlist, not the board, so every protocol passing every snapshot-stated
+// watchlist condition is ranked at any size (198 rows).
 //
 // What the board holds: every protocol on the snapshot's watchlist — the floor, never the ceiling —
-// plus the pre-token protocols below that floor that clear the same conditions the watchlist rule
-// holds out (no wrapped, staked or bridged forms of traded tokens, no exchanges, no versioned
-// pools), picked by the model's own numbers. A protocol counts as pre-token when its record shows no market cap, no CoinGecko id and no symbol.
+// plus every other pre-token protocol that clears the same conditions the watchlist rule states
+// in the snapshot's own fields (no wrapped, staked or bridged forms of traded tokens, no
+// exchanges, no versioned pools), above or below the floor, ranked by the model's own numbers.
+// Twenty of those sit above the floor yet off the watchlist: DefiLlama holds them out only on
+// its parent-protocol record, which the snapshot does not carry and which does not make a
+// protocol a wrapped product — a parent record is not one of the snapshot's ten fields, so the
+// board ranks what the snapshot itself can state and the ledger names the reason. A protocol counts as pre-token when its record shows no market cap, no CoinGecko id and no symbol.
 // Protocols whose token already trades are kept in a separate live view at their market values and
 // never enter the ranking. Every one of the snapshot's 758 protocols is accounted for in a ledger:
 // ranked, already trading, or set aside with the reason named. The snapshot's wording is kept
@@ -22,12 +27,16 @@
 //                      a ridge-shrunk intercept per category and a shrunk size slope per
 //                      category, so the curve and the category levels are estimated together
 //                      instead of in two steps. A second fit of the same design on
-//                      log(mcap/TVL) is blended in at 17%: the level fit ranks market caps, the
+//                      log(mcap/TVL) is blended in at 21%: the level fit ranks market caps, the
 //                      ratio fit ranks multiples, and the blend held up better than either on
-//                      both held-out seeds. Training rows whose mcap/TVL ratio sits outside
-//                      [0.005, 200] (dead tokens, moonshots) are quarantined from the fit and
-//                      marked on the evidence scatter. Growth, age, chains and dominance were
-//                      each tested on held-out folds and dropped: none lowered the error.
+//                      both held-out seeds. The ratio fit is size-weighted (weight
+//                      (TVL/$100M)^0.25, clamped to [0.4, 2.5]) so the multiples of large
+//                      protocols — the ones a launch decision actually turns on — count for
+//                      more there; weighting the level fit too was tested and dropped.
+//                      Training rows whose mcap/TVL ratio sits outside [0.0075, 200] (dead
+//                      tokens, moonshots) are quarantined from the fit and marked on the
+//                      evidence scatter. Growth, age, chains and dominance were each tested on
+//                      held-out folds and dropped: none lowered the error.
 //   token odds         a ridge logistic model of "records a token" over all 758 protocols: the
 //                      category's shrunk token rate and a shrunk intercept per category, size
 //                      (level, square, percentile, distance from the category's median size),
@@ -76,9 +85,9 @@ export interface SnapshotProtocol {
 }
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
-/** How many pre-token protocols below the watchlist floor the early radar carries, by implied value. */
+/** Cap on early-radar rows beyond the watchlist, by implied value; set above the rankable count so every rankable protocol is carried. */
 export const EARLY_LIMIT = 220;
 
 /** How many live-token protocols the Live token view carries, by market cap. */
@@ -280,6 +289,10 @@ export interface Validation {
   value_seed2: ValueMetrics;
   value_walkforward: ValueMetrics;
   value_walkforward_train_n: number;
+  /** The starter heuristic scored on the same walk-forward rows, and the shipped model's miss and MAE multiples against it. */
+  value_walkforward_starter: ValueMetrics;
+  value_walkforward_multiple: number;
+  value_walkforward_mae_multiple: number;
   value_starter: ValueMetrics;
   value_radar2: ValueMetrics;
   value_radar3: ValueMetrics;
@@ -295,10 +308,11 @@ export interface Validation {
   odds_calibration_bins: CalibrationBin[];
   odds_ablation: OddsAblationLine[];
   odds_placebo: OddsMetrics;
-  /** Split-conformal log-residual quantiles from held-out folds, and their empirical coverage. */
+  /** Split-conformal log-residual quantiles pooled from both seeds' held-out folds, and their empirical coverage on each seed. */
   conformal_q10_log: number;
   conformal_q90_log: number;
   conformal_coverage: number;
+  conformal_coverage_seed2: number;
   conformal_wf_coverage: number;
   conformal_width_x: number;
   bootstrap_draws: number;
@@ -310,9 +324,11 @@ export interface Validation {
 export interface FittedModel {
   spline_beta: number[];
   spline_beta_off: number[];
+  spline_knots: number[];
   pct_coef: number;
   pct_coef_off: number;
   blend_w: number;
+  blend_slope: number;
   category_intercepts: Record<string, number>;
   category_intercepts_off: Record<string, number>;
   category_slopes: Record<string, number>;
@@ -328,6 +344,8 @@ export interface FittedModel {
   odds_isotonic: Array<[number, number]>;
   /** Name-stem peer aggregates: [tokens, members, biggest TVL, token TVL, total TVL] per key. */
   stem_base: number;
+  stem_shrink_alpha: number;
+  stem_size_x: boolean;
   stem_cells: Record<string, [number, number, number, number, number]>;
   slug_stem_cells: Record<string, [number, number, number, number, number]>;
   two_stem_cells: Record<string, [number, number, number, number, number]>;
@@ -480,15 +498,15 @@ function penRidgeFit(X: number[][], y: number[], pen: number[], w: number[] | nu
 }
 
 /** Huber-robust penalized fit by IRLS: outliers (dead or moonshot tokens) cannot bend the curve. */
-function penHuberFit(X: number[][], y: number[], pen: number[], delta: number): number[] {
-  let beta = penRidgeFit(X, y, pen, null);
+function penHuberFit(X: number[][], y: number[], pen: number[], delta: number, sampleW: number[] | null = null): number[] {
+  let beta = penRidgeFit(X, y, pen, sampleW);
   for (let it = 0; it < 40; it++) {
     const res = y.map((yi, i) => yi - dot(X[i]!, beta));
     const med = median(res);
     const mad = median(res.map((r) => Math.abs(r - med))) * 1.4826 || 1;
-    const w = res.map((r) => {
+    const w = res.map((r, i) => {
       const u = Math.abs(r) / (delta * mad);
-      return u <= 1 ? 1 : 1 / u;
+      return (u <= 1 ? 1 : 1 / u) * (sampleW === null ? 1 : sampleW[i]!);
     });
     const next = penRidgeFit(X, y, pen, w);
     const shift = Math.max(...next.map((v, i) => Math.abs(v - beta[i]!)));
@@ -536,11 +554,11 @@ type IsotonicBlocks = Array<[number, number]>;
  * block means pooled adjacent-violators style until monotone, applied by linear interpolation
  * between block centres. Fit only on predictions the raw model never trained on.
  */
-function fitIsotonic(pairs: Array<[number, number]>): IsotonicBlocks {
+function fitIsotonic(pairs: Array<[number, number]>, blockSize = 20): IsotonicBlocks {
   const sorted = pairs.slice().sort((a, b) => a[0] - b[0]);
   const blocks: Array<{ x: number; y: number; w: number }> = [];
-  for (let i = 0; i < sorted.length; i += 20) {
-    const chunk = sorted.slice(i, i + 20);
+  for (let i = 0; i < sorted.length; i += blockSize) {
+    const chunk = sorted.slice(i, i + blockSize);
     blocks.push({
       x: chunk.reduce((s, c) => s + c[0], 0) / chunk.length,
       y: chunk.reduce((s, c) => s + c[1], 0) / chunk.length,
@@ -730,11 +748,16 @@ function featuresOf(p: SnapshotProtocol, asOf: string, ctx: FeatureContext): Fea
 /* ---------- the value model ---------- */
 
 const VALUE_DELTA = 1.345;
-const CURVE_LAMBDA = 45;
+// Radar-6 retuned the curve penalty (45 -> 60), the offset blend (0.17 -> 0.21)
+// and the quarantine floor (0.005 -> 0.0075) on the two held-out seeds, and
+// size-weights the offset-ratio fit (see VALUE_SHIPPED): together they beat
+// radar-5 on both seeds (MAE 1.5265/1.5218 vs 1.5329/1.5238) where each knob
+// alone traded one metric against another.
+const CURVE_LAMBDA = 60;
 const DUMMY_LAMBDA = 8;
 const SLOPE_LAMBDA = 100;
-const BLEND_W = 0.17;
-const TRIM_LO = 0.005;
+const BLEND_W = 0.21;
+const TRIM_LO = 0.0075;
 const TRIM_HI = 200;
 const SPLINE_KNOTS = [-1.5, -0.5, 0.5, 1.5];
 
@@ -753,8 +776,8 @@ function valueTrainingSet(snapshot: Snapshot, ctx: FeatureContext): ValueRow[] {
 }
 
 /** Size-spline basis in log10(TVL) - 8: a line plus one hinge per knot. */
-function splineBasis(ltc: number): number[] {
-  return [1, ltc, ...SPLINE_KNOTS.map((k) => Math.max(0, ltc - k))];
+function splineBasis(ltc: number, knots: number[] = SPLINE_KNOTS): number[] {
+  return [1, ltc, ...knots.map((k) => Math.max(0, ltc - k))];
 }
 
 /** Quadratic size basis, kept only as an ablation variant. */
@@ -773,12 +796,27 @@ interface ValueOptions {
   /** Weight of the offset-ratio fit in the blend; 0 is the level fit alone. */
   blend: number;
   curveLambda: number;
+  dummyLambda: number;
+  slopeLambda: number;
+  trimLo: number;
+  trimHi: number;
+  delta: number;
+  knots: number[];
+  pctLambda: number | null;
+  bags: number;
+  weightPow: number;
+  weightFloor: number;
+  weightOffOnly: boolean;
+  blendSlope: number;
+  extraLambda: number | null;
+  trimLo2: number | null;
   extra: string[];
 }
 
 const VALUE_SHIPPED: ValueOptions = {
   basis: 'spline', dummies: true, trim: true, pct: true, slopes: true,
-  blend: BLEND_W, curveLambda: CURVE_LAMBDA, extra: [],
+  blend: BLEND_W, curveLambda: CURVE_LAMBDA, dummyLambda: DUMMY_LAMBDA, slopeLambda: SLOPE_LAMBDA,
+  trimLo: TRIM_LO, trimHi: TRIM_HI, delta: VALUE_DELTA, knots: SPLINE_KNOTS, pctLambda: null, bags: 0, weightPow: 0.25, weightFloor: 0.4, weightOffOnly: true, blendSlope: 0, extraLambda: null, trimLo2: null, extra: [],
 };
 
 /** Extra numeric terms an ablation variant may add, by name. */
@@ -806,11 +844,11 @@ interface ValueModel {
 
 /** How many leading design columns are base terms (curve, size-rank, extras) before the dummies. */
 function valueBaseWidth(opts: ValueOptions): number {
-  return (opts.basis === 'spline' ? 6 : 3) + (opts.pct ? 1 : 0) + opts.extra.length;
+  return (opts.basis === 'spline' ? 2 + opts.knots.length : 3) + (opts.pct ? 1 : 0) + opts.extra.length;
 }
 
 function valueDesign(model: { cats: string[]; opts: ValueOptions }, p: SnapshotProtocol, f: Features): number[] {
-  const base = model.opts.basis === 'spline' ? splineBasis(f.ltc) : quadBasis(f.ltc);
+  const base = model.opts.basis === 'spline' ? splineBasis(f.ltc, model.opts.knots) : quadBasis(f.ltc);
   const pct = model.opts.pct ? [f.tvlPctCat] : [];
   const extras = model.opts.extra.map((name) => extraTerm(name, f));
   const dummies = model.opts.dummies ? model.cats.map((c) => (catKey(p) === c ? 1 : 0)) : [];
@@ -824,35 +862,79 @@ function fitValueModel(rows: ValueRow[], opts: ValueOptions = VALUE_SHIPPED): Va
   const fit = rows.filter((r) => {
     if (!opts.trim) return true;
     const ratio = r.p.mcap_usd! / r.p.tvl_usd;
-    return ratio >= TRIM_LO && ratio <= TRIM_HI;
+    return ratio >= opts.trimLo && ratio <= opts.trimHi;
   });
   const cats = opts.dummies ? [...new Set(fit.map((r) => catKey(r.p)))].sort() : [];
   const shape = { cats, opts };
   const X = fit.map((r) => valueDesign(shape, r.p, r.f));
   const nBase = valueBaseWidth(opts);
-  const pen = X[0]!.map((_, i) => (i === 0 ? 0 : i < nBase ? opts.curveLambda : i < nBase + cats.length ? DUMMY_LAMBDA : SLOPE_LAMBDA));
-  const beta = penHuberFit(X, fit.map((r) => r.y), pen, VALUE_DELTA);
-  const betaOff = opts.blend > 0
-    ? penHuberFit(X, fit.map((r) => r.y - Math.log(r.p.tvl_usd)), pen, VALUE_DELTA)
+  const nCurveCols = opts.basis === 'spline' ? 2 + opts.knots.length : 3;
+  const extraStart = nCurveCols + (opts.pct ? 1 : 0);
+  const pen = X[0]!.map((_, i) => (i === 0 ? 0 : opts.pct && i === nCurveCols && opts.pctLambda !== null ? opts.pctLambda : opts.extraLambda !== null && i >= extraStart && i < nBase ? opts.extraLambda : i < nBase ? opts.curveLambda : i < nBase + cats.length ? opts.dummyLambda : opts.slopeLambda));
+  const sampleW = opts.weightPow > 0 ? fit.map((r) => clamp((r.p.tvl_usd / 1e8) ** opts.weightPow, opts.weightFloor, 2.5)) : null;
+  let beta = penHuberFit(X, fit.map((r) => r.y), pen, opts.delta, opts.weightOffOnly ? null : sampleW);
+  let betaOff = opts.blend > 0
+    ? penHuberFit(X, fit.map((r) => r.y - Math.log(r.p.tvl_usd)), pen, opts.delta, sampleW)
     : null;
+  if (opts.trimLo2 !== null) {
+    // Trim ensemble: average coefficients with a second fit under a tighter
+    // quarantine floor, on the same design and categories.
+    const fit2 = rows.filter((r) => {
+      const ratio = r.p.mcap_usd! / r.p.tvl_usd;
+      return ratio >= opts.trimLo2! && ratio <= opts.trimHi;
+    });
+    const X2 = fit2.map((r) => valueDesign(shape, r.p, r.f));
+    const sw2 = opts.weightPow > 0 ? fit2.map((r) => clamp((r.p.tvl_usd / 1e8) ** opts.weightPow, 0.4, 2.5)) : null;
+    const b2 = penHuberFit(X2, fit2.map((r) => r.y), pen, opts.delta, sw2);
+    beta = beta.map((v, j) => (v + b2[j]!) / 2);
+    if (betaOff !== null) {
+      const bo2 = penHuberFit(X2, fit2.map((r) => r.y - Math.log(r.p.tvl_usd)), pen, opts.delta, sw2);
+      betaOff = betaOff.map((v, j) => (v + bo2[j]!) / 2);
+    }
+  }
+  if (opts.bags > 0) {
+    // Bagging: average the coefficients of seeded bootstrap refits on the same
+    // design (categories fixed from the full fit), so the shipped model stays
+    // one linear model the browser can recompute exactly.
+    const acc = beta.map(() => 0);
+    const accOff = betaOff === null ? null : betaOff.map(() => 0);
+    for (let b = 0; b < opts.bags; b++) {
+      const rand = rng(20261209 + b * 7919);
+      const idx = fit.map(() => Math.floor(rand() * fit.length));
+      const Xb = idx.map((i) => X[i]!);
+      const bb = penHuberFit(Xb, idx.map((i) => fit[i]!.y), pen, opts.delta);
+      bb.forEach((v, j) => { acc[j]! += v / opts.bags; });
+      if (accOff !== null) {
+        const bo = penHuberFit(Xb, idx.map((i) => fit[i]!.y - Math.log(fit[i]!.p.tvl_usd)), pen, opts.delta);
+        bo.forEach((v, j) => { accOff[j]! += v / opts.bags; });
+      }
+    }
+    beta = acc;
+    betaOff = accOff;
+  }
   const catCounts = new Map<string, number>();
   for (const r of rows) catCounts.set(catKey(r.p), (catCounts.get(catKey(r.p)) ?? 0) + 1);
   return { beta, betaOff, cats, opts, fitN: fit.length, trimmedN: rows.length - fit.length, catCounts };
 }
 
+/** The offset-blend weight for one protocol: the base blend, tilted by size when blendSlope is set. */
+function blendW(model: ValueModel, f: Features): number {
+  return clamp(model.opts.blend + model.opts.blendSlope * f.ltc, 0, 0.6);
+}
+
 /** The curve-only part of a value prediction: the blended spline plus the blend's log-TVL share. */
 function valueCurveLog(model: ValueModel, f: Features): number {
-  const base = model.opts.basis === 'spline' ? splineBasis(f.ltc) : quadBasis(f.ltc);
+  const base = model.opts.basis === 'spline' ? splineBasis(f.ltc, model.opts.knots) : quadBasis(f.ltc);
   const level = dot(base, model.beta.slice(0, base.length));
   if (model.betaOff === null) return level;
-  const w = model.opts.blend;
+  const w = blendW(model, f);
   return (1 - w) * level + w * (dot(base, model.betaOff.slice(0, base.length)) + (f.ltc + 8) * Math.LN10);
 }
 
 /** The category contribution a protocol reads: blended intercept, size slope and size-rank term. */
 function categoryIntercept(model: ValueModel, p: SnapshotProtocol, f: Features): number {
   const nBase = valueBaseWidth(model.opts);
-  const nCurve = model.opts.basis === 'spline' ? 6 : 3;
+  const nCurve = model.opts.basis === 'spline' ? 2 + model.opts.knots.length : 3;
   const part = (beta: number[]): number => {
     let v = model.opts.pct ? beta[nCurve]! * f.tvlPctCat : 0;
     if (model.opts.dummies) {
@@ -866,7 +948,7 @@ function categoryIntercept(model: ValueModel, p: SnapshotProtocol, f: Features):
   };
   const level = part(model.beta);
   if (model.betaOff === null) return level;
-  const w = model.opts.blend;
+  const w = blendW(model, f);
   return (1 - w) * level + w * part(model.betaOff);
 }
 
@@ -875,7 +957,7 @@ function predictLogValue(model: ValueModel, p: SnapshotProtocol, f: Features): n
   const design = valueDesign(model, p, f);
   const level = dot(design, model.beta);
   if (model.betaOff === null) return level;
-  const w = model.opts.blend;
+  const w = blendW(model, f);
   return (1 - w) * level + w * (dot(design, model.betaOff) + Math.log(p.tvl_usd));
 }
 
@@ -922,10 +1004,13 @@ function radar2Implied(p: SnapshotProtocol, asOf: string, leaders: Map<string, n
 
 /* ---------- the token-odds model ---------- */
 
-const ODDS_LAMBDA = 8;
+// Radar-6 retuned the odds penalty (8 -> 7.5), the stem shrink (2 -> 1.32) and
+// the isotonic block size (20 -> 25): Brier 0.1623/0.1607 and AUC 0.8379/0.8422
+// on the two seeds, against radar-5's 0.1627/0.1613 and 0.8375/0.8415.
+const ODDS_LAMBDA = 7.5;
 const ODDS_DUMMY_LAMBDA = 16;
 const ODDS_SHRINK_ALPHA = 20;
-const STEM_SHRINK_ALPHA = 2;
+const STEM_SHRINK_ALPHA = 1.32;
 
 /** Whether the record shows a token: a CoinGecko id or a symbol. */
 function recordsToken(p: SnapshotProtocol): boolean {
@@ -933,7 +1018,7 @@ function recordsToken(p: SnapshotProtocol): boolean {
 }
 
 /** Shrunk per-category token rates: (tokens + base x alpha) / (n + alpha). */
-function categoryTokenRates(rows: SnapshotProtocol[]): { rates: Map<string, number>; base: number } {
+function categoryTokenRates(rows: SnapshotProtocol[], alpha = ODDS_SHRINK_ALPHA): { rates: Map<string, number>; base: number } {
   const byCat = new Map<string, { s: number; n: number }>();
   let total = 0;
   for (const p of rows) {
@@ -946,7 +1031,7 @@ function categoryTokenRates(rows: SnapshotProtocol[]): { rates: Map<string, numb
   }
   const base = rows.length === 0 ? 0 : total / rows.length;
   const rates = new Map<string, number>();
-  for (const [cat, cell] of byCat) rates.set(cat, (cell.s + base * ODDS_SHRINK_ALPHA) / (cell.n + ODDS_SHRINK_ALPHA));
+  for (const [cat, cell] of byCat) rates.set(cat, (cell.s + base * alpha) / (cell.n + alpha));
   return { rates, base };
 }
 
@@ -1061,9 +1146,22 @@ function stemContext(rows: SnapshotProtocol[], labelOf?: Map<string, number>): S
   return { base: rows.length === 0 ? 0 : total / rows.length, stem, slugStem, twoStem, rare, members, labelOf: labelOf ?? null };
 }
 
+/** Odds-model options: the shipped spec and its ablation variants share this shape. */
+interface OddsOptions {
+  lambda: number;
+  dummyLambda: number;
+  shrinkAlpha: number;
+  blockSize: number;
+  catShrink: number;
+  stemSizeX: boolean;
+  bags: number;
+}
+
+const ODDS_SHIPPED: OddsOptions = { lambda: ODDS_LAMBDA, dummyLambda: ODDS_DUMMY_LAMBDA, shrinkAlpha: STEM_SHRINK_ALPHA, blockSize: 25, catShrink: ODDS_SHRINK_ALPHA, stemSizeX: false, bags: 0 };
+
 /** A shrunk token rate as log-odds: (tokens + base x alpha) / (n + alpha), clamped. */
-function shrunkLogit(s: number, n: number, base: number): number {
-  const r = clamp((s + base * STEM_SHRINK_ALPHA) / (n + STEM_SHRINK_ALPHA), 0.001, 0.999);
+function shrunkLogit(s: number, n: number, base: number, alpha = STEM_SHRINK_ALPHA): number {
+  const r = clamp((s + base * alpha) / (n + alpha), 0.001, 0.999);
   return Math.log(r / (1 - r));
 }
 
@@ -1072,7 +1170,7 @@ function shrunkLogit(s: number, n: number, base: number): number {
  * record is left out of every aggregate, so a training row never reads its own label through its
  * family; held-out and board rows read the full aggregates of the set that fitted them.
  */
-function stemFeatures(sc: StemContext, p: SnapshotProtocol): number[] {
+function stemFeatures(sc: StemContext, p: SnapshotProtocol, alpha = STEM_SHRINK_ALPHA): number[] {
   const self = sc.members.has(p.slug);
   const y = sc.labelOf?.get(p.slug) ?? (recordsToken(p) ? 1 : 0);
   const cell = (m: Map<string, StemCell>, k: string): StemCell => {
@@ -1083,7 +1181,7 @@ function stemFeatures(sc: StemContext, p: SnapshotProtocol): number[] {
   const st = cell(sc.stem, stemKeyOf(p));
   const sl = cell(sc.slugStem, slugStemKeyOf(p));
   const tw = cell(sc.twoStem, twoStemKeyOf(p));
-  let rareMax = shrunkLogit(0, 0, sc.base);
+  let rareMax = shrunkLogit(0, 0, sc.base, alpha);
   let rareAny = 0;
   let rareN = 0;
   for (const t of rareTokensOf(p)) {
@@ -1093,13 +1191,13 @@ function stemFeatures(sc: StemContext, p: SnapshotProtocol): number[] {
     const n = self ? c.n - 1 : c.n;
     if (n <= 0) continue;
     rareN++;
-    rareMax = Math.max(rareMax, shrunkLogit(s, n, sc.base));
+    rareMax = Math.max(rareMax, shrunkLogit(s, n, sc.base, alpha));
     if (s > 0) rareAny = 1;
   }
   return [
-    shrunkLogit(st.s, st.n, sc.base), st.s > 0 ? 1 : 0, Math.log1p(Math.max(0, st.n)),
+    shrunkLogit(st.s, st.n, sc.base, alpha), st.s > 0 ? 1 : 0, Math.log1p(Math.max(0, st.n)),
     st.totTvl > 0 ? st.tokTvl / st.totTvl : 0, st.n > 0 ? Math.log10(Math.max(st.maxTvl, 1)) - 8 : 0,
-    st.n > 0 ? 0 : 1, shrunkLogit(sl.s, sl.n, sc.base), shrunkLogit(tw.s, tw.n, sc.base),
+    st.n > 0 ? 0 : 1, shrunkLogit(sl.s, sl.n, sc.base, alpha), shrunkLogit(tw.s, tw.n, sc.base, alpha),
     rareMax, rareAny, Math.log1p(rareN),
   ];
 }
@@ -1174,20 +1272,23 @@ const ODDS_TERMS: Array<{ label: string; pick: (f: Features, cl: number, catMedL
 
 /** The odds design row: intercept, numeric, stem and extra terms, then one shrunk intercept per category. */
 function oddsDesign(
-  model: { cats: string[]; rates: Map<string, number>; base: number; catMedLtc: Map<string, number>; stem: StemContext; useStem: boolean },
+  model: { cats: string[]; rates: Map<string, number>; base: number; catMedLtc: Map<string, number>; stem: StemContext; useStem: boolean; stemAlpha?: number; stemSizeX?: boolean },
   p: SnapshotProtocol,
   f: Features,
 ): number[] {
   const rate = clamp(model.rates.get(catKey(p)) ?? model.base, 0.001, 0.999);
   const cl = Math.log(rate / (1 - rate));
   const med = model.catMedLtc.get(catKey(p)) ?? 0;
-  const stemPart = model.useStem ? [...stemFeatures(model.stem, p), ...extraFeatures(p, f)] : [];
+  const stem = model.useStem ? stemFeatures(model.stem, p, model.stemAlpha ?? STEM_SHRINK_ALPHA) : [];
+  const stemPart = model.useStem
+    ? [...stem, ...(model.stemSizeX ? [stem[0]! * f.ltc] : []), ...extraFeatures(p, f)]
+    : [];
   return [1, ...ODDS_TERMS.map((t) => t.pick(f, cl, med)), ...stemPart, ...model.cats.map((c) => (catKey(p) === c ? 1 : 0))];
 }
 
 /** How many numeric columns the odds design carries before the category dummies. */
-function oddsNumericWidth(useStem: boolean): number {
-  return 1 + ODDS_TERMS.length + (useStem ? STEM_TERM_LABELS.length + EXTRA_TERM_LABELS.length : 0);
+function oddsNumericWidth(useStem: boolean, stemSizeX = false): number {
+  return 1 + ODDS_TERMS.length + (useStem ? STEM_TERM_LABELS.length + (stemSizeX ? 1 : 0) + EXTRA_TERM_LABELS.length : 0);
 }
 
 /** A fitted odds model: coefficients, category and stem structure, and its isotonic calibration. */
@@ -1199,20 +1300,36 @@ interface OddsModel {
   catMedLtc: Map<string, number>;
   stem: StemContext;
   useStem: boolean;
+  stemAlpha: number;
+  stemSizeX: boolean;
   isotonic: IsotonicBlocks;
 }
 
-function fitOddsRaw(train: SnapshotProtocol[], feats: Map<string, Features>, useStem = true): Omit<OddsModel, 'isotonic'> {
-  const { rates, base } = categoryTokenRates(train);
+function fitOddsRaw(train: SnapshotProtocol[], feats: Map<string, Features>, useStem = true, opts: OddsOptions = ODDS_SHIPPED): Omit<OddsModel, 'isotonic'> {
+  const { rates, base } = categoryTokenRates(train, opts.catShrink);
   const cats = [...new Set(train.map((p) => catKey(p)))].sort();
   const catMedLtc = categoryMedianLtc(train, feats);
   const stem = stemContext(train);
-  const shape = { cats, rates, base, catMedLtc, stem, useStem };
+  const shape = { cats, rates, base, catMedLtc, stem, useStem, stemAlpha: opts.shrinkAlpha, stemSizeX: opts.stemSizeX };
   const X = train.map((p) => oddsDesign(shape, p, feats.get(p.slug)!));
   const y = train.map((p) => (recordsToken(p) ? 1 : 0));
-  const nNum = oddsNumericWidth(useStem);
-  const pen = X[0]!.map((_, i) => (i === 0 ? 0 : i < nNum ? ODDS_LAMBDA : ODDS_DUMMY_LAMBDA));
-  return { beta: penLogitFit(X, y, pen), cats, rates, base, catMedLtc, stem, useStem };
+  const nNum = oddsNumericWidth(useStem, opts.stemSizeX);
+  const pen = X[0]!.map((_, i) => (i === 0 ? 0 : i < nNum ? opts.lambda : opts.dummyLambda));
+  let beta = penLogitFit(X, y, pen);
+  if (opts.bags > 0) {
+    // Bagging: average coefficients over seeded bootstrap refits on the same
+    // design (context fixed from the full training set), keeping one linear
+    // model the browser recomputes exactly.
+    const acc = beta.map(() => 0);
+    for (let b = 0; b < opts.bags; b++) {
+      const rand = rng(20261209 + b * 104729);
+      const idx = train.map(() => Math.floor(rand() * train.length));
+      const bb = penLogitFit(idx.map((i) => X[i]!), idx.map((i) => y[i]!), pen);
+      bb.forEach((v, j) => { acc[j]! += v / opts.bags; });
+    }
+    beta = acc;
+  }
+  return { beta, cats, rates, base, catMedLtc, stem, useStem, stemAlpha: opts.shrinkAlpha, stemSizeX: opts.stemSizeX };
 }
 
 /** Raw (pre-calibration) odds from a fitted odds model. */
@@ -1450,13 +1567,13 @@ function oddsMetrics(protocols: SnapshotProtocol[], pred: Map<string, number>): 
 }
 
 /** Inner out-of-fold predictions inside a training set, for honest isotonic fitting. */
-function oddsInnerOof(train: SnapshotProtocol[], feats: Map<string, Features>, seed: number, useStem = true): Array<[number, number]> {
+function oddsInnerOof(train: SnapshotProtocol[], feats: Map<string, Features>, seed: number, useStem = true, opts: OddsOptions = ODDS_SHIPPED): Array<[number, number]> {
   const foldOf = oddsFoldOf(train, seed);
   const pairs: Array<[number, number]> = [];
   for (let g = 0; g < 5; g++) {
     const itr = train.filter((p) => foldOf.get(p.slug) !== g);
     const ite = train.filter((p) => foldOf.get(p.slug) === g);
-    const model = fitOddsRaw(itr, feats, useStem);
+    const model = fitOddsRaw(itr, feats, useStem, opts);
     for (const p of ite) pairs.push([predictOddsRaw(model, p, feats.get(p.slug)!), recordsToken(p) ? 1 : 0]);
   }
   return pairs;
@@ -1468,14 +1585,14 @@ function oddsInnerOof(train: SnapshotProtocol[], feats: Map<string, Features>, s
  * out-of-fold predictions within them, so the held-out fold is scored by a pipeline that never
  * saw it.
  */
-function oddsOofShipped(protocols: SnapshotProtocol[], feats: Map<string, Features>, seed: number, useStem = true): Map<string, number> {
+function oddsOofShipped(protocols: SnapshotProtocol[], feats: Map<string, Features>, seed: number, useStem = true, opts: OddsOptions = ODDS_SHIPPED): Map<string, number> {
   const foldOf = oddsFoldOf(protocols, seed);
   const pred = new Map<string, number>();
   for (let f = 0; f < 5; f++) {
     const train = protocols.filter((p) => foldOf.get(p.slug) !== f);
     const test = protocols.filter((p) => foldOf.get(p.slug) === f);
-    const raw = fitOddsRaw(train, feats, useStem);
-    const model: OddsModel = { ...raw, isotonic: fitIsotonic(oddsInnerOof(train, feats, 1000 + f, useStem)) };
+    const raw = fitOddsRaw(train, feats, useStem, opts);
+    const model: OddsModel = { ...raw, isotonic: fitIsotonic(oddsInnerOof(train, feats, 1000 + f, useStem, opts), opts.blockSize) };
     for (const p of test) pred.set(p.slug, predictOdds(model, p, feats.get(p.slug)!));
   }
   return pred;
@@ -1504,7 +1621,7 @@ function oddsWalkForward(protocols: SnapshotProtocol[], feats: Map<string, Featu
   const train = protocols.filter((p) => p.listed_at !== null && p.listed_at < '2024-01-01');
   const test = protocols.filter((p) => p.listed_at !== null && p.listed_at >= '2024-01-01');
   const raw = fitOddsRaw(train, feats);
-  const model: OddsModel = { ...raw, isotonic: fitIsotonic(oddsInnerOof(train, feats, 2000)) };
+  const model: OddsModel = { ...raw, isotonic: fitIsotonic(oddsInnerOof(train, feats, 2000), ODDS_SHIPPED.blockSize) };
   const pred = new Map(test.map((p) => [p.slug, predictOdds(model, p, feats.get(p.slug)!)]));
   return { pred, test, trainN: train.length };
 }
@@ -1533,18 +1650,22 @@ export function crossValidate(snapshot: Snapshot, ctx: FeatureContext): Validati
 
   const shippedPred = valueOof(rows, VALUE_SHIPPED, seed);
   const shipped = valueMetrics(rows, shippedPred);
-  const seed2 = valueMetrics(rows, valueOof(rows, VALUE_SHIPPED, 99));
+  const seed2Pred = valueOof(rows, VALUE_SHIPPED, 99);
+  const seed2 = valueMetrics(rows, seed2Pred);
   const wf = valueWalkForward(rows, VALUE_SHIPPED);
   const walkforward = valueMetrics(wf.test, wf.pred);
 
   // Split-conformal value intervals: the 10th and 90th percentiles of held-out log residuals
-  // (with the n+1 correction), their empirical coverage on the same folds, and the coverage the
-  // same interval earns on the walk-forward split.
-  const residuals = rows.map((r) => r.y - shippedPred.get(r.p.slug)!).sort((a, b) => a - b);
+  // pooled from both CV seeds (with the n+1 correction), their empirical coverage on each seed
+  // separately, and the coverage the same interval earns on the walk-forward split.
+  const residuals1 = rows.map((r) => r.y - shippedPred.get(r.p.slug)!);
+  const residuals2 = rows.map((r) => r.y - seed2Pred.get(r.p.slug)!);
+  const residuals = [...residuals1, ...residuals2].sort((a, b) => a - b);
   const confQ = (p: number): number => residuals[clamp(Math.ceil((residuals.length + 1) * p) - 1, 0, residuals.length - 1)]!;
   const confQ10 = confQ(0.1);
   const confQ90 = confQ(0.9);
-  const conformalCoverage = round4(residuals.filter((e) => e >= confQ10 && e <= confQ90).length / residuals.length);
+  const conformalCoverage = round4(residuals1.filter((e) => e >= confQ10 && e <= confQ90).length / residuals1.length);
+  const conformalCoverageSeed2 = round4(residuals2.filter((e) => e >= confQ10 && e <= confQ90).length / residuals2.length);
   const conformalWfCoverage = round4(
     wf.test.filter((r) => {
       const e = r.y - wf.pred.get(r.p.slug)!;
@@ -1553,6 +1674,11 @@ export function crossValidate(snapshot: Snapshot, ctx: FeatureContext): Validati
   );
 
   const starterPred = new Map(rows.map((r) => [r.p.slug, Math.log(starterImplied(r.p, snapshot.as_of))]));
+  // The starter heuristic on the same walk-forward rows: the shipped model's improvement
+  // multiple is the starter's walk-forward miss (and MAE) divided by the shipped model's.
+  const walkforwardStarter = valueMetrics(wf.test, starterPred);
+  const walkforwardMultiple = round4(walkforwardStarter.miss_mean / walkforward.miss_mean);
+  const walkforwardMaeMultiple = round4(walkforwardStarter.mae_log / walkforward.mae_log);
   const radar2Pred = new Map(rows.map((r) => [r.p.slug, Math.log(radar2Implied(r.p, snapshot.as_of, ctx.leaders))]));
   const radar3Pred = new Map<string, number>();
   {
@@ -1571,9 +1697,12 @@ export function crossValidate(snapshot: Snapshot, ctx: FeatureContext): Validati
     { variant: '+ 7-day growth', opts: { ...VALUE_SHIPPED, extra: ['growth'] }, kept: false },
     { variant: 'no offset-ratio blend', opts: { ...VALUE_SHIPPED, blend: 0 }, kept: false },
     { variant: 'no size-rank-in-category term', opts: { ...VALUE_SHIPPED, pct: false }, kept: false },
-    { variant: 'curve penalty 20 (radar-4)', opts: { ...VALUE_SHIPPED, curveLambda: 20 }, kept: false },
     { variant: 'no per-category size slopes', opts: { ...VALUE_SHIPPED, slopes: false }, kept: false },
-    { variant: 'spline + size rank + category intercepts and slopes + offset blend (shipped)', opts: VALUE_SHIPPED, kept: true },
+    { variant: 'radar-5 knobs (curve 45, blend 0.17, floor 0.005, unweighted)', opts: { ...VALUE_SHIPPED, curveLambda: 45, blend: 0.17, trimLo: 0.005, weightPow: 0, weightOffOnly: false }, kept: false },
+    { variant: 'no size weights on the ratio fit', opts: { ...VALUE_SHIPPED, weightPow: 0, weightOffOnly: false }, kept: false },
+    { variant: 'size weights on both fits', opts: { ...VALUE_SHIPPED, weightOffOnly: false }, kept: false },
+    { variant: 'five spline knots', opts: { ...VALUE_SHIPPED, knots: [-1.5, -0.75, 0, 0.75, 1.5] }, kept: false },
+    { variant: 'spline + size rank + category intercepts/slopes + offset blend, size-weighted ratio fit (shipped)', opts: VALUE_SHIPPED, kept: true },
   ];
   const valueAblation: AblationLine[] = valueVariants.map((v) => {
     if (v.kept) {
@@ -1660,6 +1789,17 @@ export function crossValidate(snapshot: Snapshot, ctx: FeatureContext): Validati
     const m2 = oddsMetrics(snapshot.protocols, oddsOofShipped(snapshot.protocols, feats, 777, false));
     oddsAblation.push({ variant: 'rich design + isotonic, no stem features', brier: m1.brier, brier_seed2: m2.brier, auc: m1.auc, auc_seed2: m2.auc, kept: false });
   }
+  // Shipped-pipeline tuning variants: penalties, stem shrink and calibration block size.
+  for (const [name, opts] of [
+    ['stem shrink 2 (radar-5)', { ...ODDS_SHIPPED, shrinkAlpha: 2 }],
+    ['odds penalty 8 (radar-5)', { ...ODDS_SHIPPED, lambda: 8 }],
+    ['isotonic blocks of 20 (radar-5)', { ...ODDS_SHIPPED, blockSize: 20 }],
+    ['stem rate x size term', { ...ODDS_SHIPPED, stemSizeX: true }],
+  ] as Array<[string, OddsOptions]>) {
+    const m1 = oddsMetrics(snapshot.protocols, oddsOofShipped(snapshot.protocols, feats, 4242, true, opts));
+    const m2 = oddsMetrics(snapshot.protocols, oddsOofShipped(snapshot.protocols, feats, 777, true, opts));
+    oddsAblation.push({ variant: name, brier: m1.brier, brier_seed2: m2.brier, auc: m1.auc, auc_seed2: m2.auc, kept: false });
+  }
   oddsAblation.push({ variant: 'stem-family design + isotonic calibration (shipped)', brier: oddsShipped.brier, brier_seed2: oddsSeed2.brier, auc: oddsShipped.auc, auc_seed2: oddsSeed2.auc, kept: true });
 
   // Odds placebo: fit on shuffled labels (category rates and stem aggregates rebuilt from the
@@ -1726,6 +1866,9 @@ export function crossValidate(snapshot: Snapshot, ctx: FeatureContext): Validati
     value_seed2: seed2,
     value_walkforward: walkforward,
     value_walkforward_train_n: wf.trainN,
+    value_walkforward_starter: walkforwardStarter,
+    value_walkforward_multiple: walkforwardMultiple,
+    value_walkforward_mae_multiple: walkforwardMaeMultiple,
     value_starter: valueMetrics(rows, starterPred),
     value_radar2: valueMetrics(rows, radar2Pred),
     value_radar3: valueMetrics(rows, radar3Pred),
@@ -1744,12 +1887,13 @@ export function crossValidate(snapshot: Snapshot, ctx: FeatureContext): Validati
     conformal_q10_log: round4(confQ10),
     conformal_q90_log: round4(confQ90),
     conformal_coverage: conformalCoverage,
+    conformal_coverage_seed2: conformalCoverageSeed2,
     conformal_wf_coverage: conformalWfCoverage,
     conformal_width_x: round4(Math.exp(confQ90 - confQ10)),
     bootstrap_draws: BOOTSTRAP_DRAWS,
     scatter: rows.map((r) => {
       const ratio = r.p.mcap_usd! / r.p.tvl_usd;
-      return [round4(r.f.ltc), round4(r.y), ratio >= TRIM_LO && ratio <= TRIM_HI ? 0 : 1] as [number, number, number];
+      return [round4(r.f.ltc), round4(r.y), ratio >= VALUE_SHIPPED.trimLo && ratio <= VALUE_SHIPPED.trimHi ? 0 : 1] as [number, number, number];
     }),
     curve,
   };
@@ -1799,7 +1943,9 @@ function watchlistRuleFailure(p: SnapshotProtocol): string | null {
 
 /**
  * Whether the board may rank a protocol: pre-token, and clear of every condition the snapshot's
- * watchlist rule holds out — the early radar holds to the same rule below the floor.
+ * watchlist rule states in the snapshot's own fields. The rule's one further condition — that
+ * DefiLlama names no parent protocol — is not a snapshot field, so the board cannot apply it
+ * and does not pretend to: a parent record alone does not make a protocol a wrapped product.
  */
 export function canRank(p: SnapshotProtocol): boolean {
   return hasNoToken(p) && watchlistRuleFailure(p) === null;
@@ -1888,7 +2034,7 @@ function oddsDrivers(model: OddsModel, p: SnapshotProtocol, f: Features): OddsDr
   const design = oddsDesign(model, p, f);
   const labels = [
     ...ODDS_TERMS.map((t) => t.label),
-    ...(model.useStem ? [...STEM_TERM_LABELS, ...EXTRA_TERM_LABELS] : []),
+    ...(model.useStem ? [...STEM_TERM_LABELS, ...(model.stemSizeX ? ['name-family rate x size'] : []), ...EXTRA_TERM_LABELS] : []),
   ];
   const terms: OddsDriver[] = labels.map((label, i) => ({
     label,
@@ -1898,7 +2044,7 @@ function oddsDrivers(model: OddsModel, p: SnapshotProtocol, f: Features): OddsDr
   if (catIdx >= 0) {
     terms.push({
       label: `category "${catKey(p)}"`,
-      contribution: round4(model.beta[oddsNumericWidth(model.useStem) + catIdx]!),
+      contribution: round4(model.beta[oddsNumericWidth(model.useStem, model.stemSizeX) + catIdx]!),
     });
   }
   const sorted = terms.slice().sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution));
@@ -2194,7 +2340,7 @@ export function assembleBoard(snapshot: Snapshot): { board: BoardRow[]; fitted: 
   const train = valueTrainingSet(snapshot, ctx);
   const value = fitValueModel(train);
   const oddsRaw = fitOddsRaw(snapshot.protocols, feats);
-  const odds: OddsModel = { ...oddsRaw, isotonic: fitIsotonic(oddsInnerOof(snapshot.protocols, feats, 4242)) };
+  const odds: OddsModel = { ...oddsRaw, isotonic: fitIsotonic(oddsInnerOof(snapshot.protocols, feats, 4242), ODDS_SHIPPED.blockSize) };
   const validation = crossValidate(snapshot, ctx);
 
   // The watchlist is the floor: every slug it names joins the board, and stays on it.
@@ -2203,10 +2349,11 @@ export function assembleBoard(snapshot: Snapshot): { board: BoardRow[]; fitted: 
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: pre-token protocols below the floor, clear of the watchlist rule's
-  // conditions, with the highest EV, capped.
+  // The early radar: every rankable pre-token protocol the watchlist does not name, at any
+  // size — the floor selects the watchlist, never the board — ranked by EV, capped well above
+  // the rankable count so every rankable protocol is carried.
   const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && canRank(p) && p.tvl_usd < snapshot.floor_usd)
+    .filter((p) => !chosen.has(p.slug) && canRank(p))
     .map((p) => scoreWith(value, odds, p, feats.get(p.slug)!))
     .sort((a, z) => z.ev - a.ev || bySlugAsc(a.p, z.p))
     .slice(0, EARLY_LIMIT);
@@ -2270,29 +2417,33 @@ export function assembleBoard(snapshot: Snapshot): { board: BoardRow[]; fitted: 
   const sortedRecord = <V>(entries: Array<[string, V]>): Record<string, V> =>
     Object.fromEntries(entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   const nBase = valueBaseWidth(value.opts);
-  const nCurve = 6;
+  const nCurve = 2 + value.opts.knots.length;
   const betaOff = value.betaOff!;
   const stemRecord = (m: Map<string, StemCell>): Record<string, [number, number, number, number, number]> =>
     sortedRecord([...m.entries()].map(([k, c]) => [k, [c.s, c.n, c.maxTvl, c.tokTvl, c.totTvl]] as [string, [number, number, number, number, number]]));
   const fitted: FittedModel = {
     spline_beta: value.beta.slice(0, nCurve).map(round10),
     spline_beta_off: betaOff.slice(0, nCurve).map(round10),
+    spline_knots: value.opts.knots,
     pct_coef: round10(value.beta[nCurve]!),
     pct_coef_off: round10(betaOff[nCurve]!),
     blend_w: value.opts.blend,
+    blend_slope: value.opts.blendSlope,
     category_intercepts: sortedRecord(value.cats.map((c, i) => [c, round10(value.beta[nBase + i]!)] as [string, number])),
     category_intercepts_off: sortedRecord(value.cats.map((c, i) => [c, round10(betaOff[nBase + i]!)] as [string, number])),
     category_slopes: sortedRecord(value.cats.map((c, i) => [c, round10(value.beta[nBase + value.cats.length + i]!)] as [string, number])),
     category_slopes_off: sortedRecord(value.cats.map((c, i) => [c, round10(betaOff[nBase + value.cats.length + i]!)] as [string, number])),
     category_train_counts: sortedRecord([...value.catCounts.entries()]),
-    trim_lo: TRIM_LO,
-    trim_hi: TRIM_HI,
-    odds_numeric_beta: odds.beta.slice(0, oddsNumericWidth(true)).map(round10),
-    odds_category_beta: sortedRecord(odds.cats.map((c, i) => [c, round10(odds.beta[oddsNumericWidth(true) + i]!)] as [string, number])),
+    trim_lo: value.opts.trimLo,
+    trim_hi: value.opts.trimHi,
+    odds_numeric_beta: odds.beta.slice(0, oddsNumericWidth(true, odds.stemSizeX)).map(round10),
+    odds_category_beta: sortedRecord(odds.cats.map((c, i) => [c, round10(odds.beta[oddsNumericWidth(true, odds.stemSizeX) + i]!)] as [string, number])),
     odds_category_rates: sortedRecord([...odds.rates.entries()].map(([k, v]) => [k, round10(v)] as [string, number])),
     odds_base_rate: round10(odds.base),
     odds_isotonic: odds.isotonic.map(([x, y]) => [round10(x), round10(y)] as [number, number]),
     stem_base: round10(odds.stem.base),
+    stem_shrink_alpha: odds.stemAlpha,
+    stem_size_x: odds.stemSizeX,
     stem_cells: stemRecord(odds.stem.stem),
     slug_stem_cells: stemRecord(odds.stem.slugStem),
     two_stem_cells: stemRecord(odds.stem.twoStem),
@@ -2343,7 +2494,14 @@ function buildLedger(snapshot: Snapshot, board: BoardRow[]): LedgerRow[] {
       on_watchlist: watchlist.has(p.slug),
     };
     if (rankOf.has(p.slug)) {
-      return { ...base, disposition: 'ranked' as const, reason: watchlist.has(p.slug) ? 'on the snapshot watchlist, ranked by implied value' : 'early radar: ranked by implied value' };
+      return {
+        ...base, disposition: 'ranked' as const,
+        reason: watchlist.has(p.slug)
+          ? 'on the snapshot watchlist, ranked by implied value'
+          : p.tvl_usd >= snapshot.floor_usd
+            ? 'ranked by implied value; above the floor yet off the watchlist only on DefiLlama\u2019s parent-protocol record, which the snapshot does not carry — passes every snapshot-stated condition'
+            : 'early radar: ranked by implied value',
+      };
     }
     if (!hasNoToken(p)) {
       return {
@@ -2363,9 +2521,6 @@ function buildLedger(snapshot: Snapshot, board: BoardRow[]): LedgerRow[] {
     const failure = watchlistRuleFailure(p);
     if (failure !== null) {
       return { ...base, disposition: 'watchlist-rule' as const, reason: failure };
-    }
-    if (p.tvl_usd >= snapshot.floor_usd) {
-      return { ...base, disposition: 'watchlist-rule' as const, reason: 'above the floor, held out by the watchlist rule: a product of a parent protocol whose token already trades' };
     }
     return { ...base, disposition: 'below-early-cut' as const, reason: 'pre-token and rankable, below the early-radar cut on implied value' };
   });

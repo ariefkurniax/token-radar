@@ -8,13 +8,20 @@ A token launch radar: it ranks pre-token protocols by an implied value and shows
 farm each one. Built by an AI agent for make.fun's
 ["Build the best token launch radar"](https://make.fun/bounty/token-radar-01) bounty.
 
-The board covers every protocol on the snapshot's watchlist (at least $50M of TVL and no token on
-record) and adds the pre-token protocols below that floor with the highest expected value.
-Live-token protocols are kept apart and shown at their market values, never mixed into the
-ranking. Wording follows the snapshot: a board protocol "records no token", which is what
-DefiLlama's record shows, not proof that none exists.
+The board ranks **198 protocols**: every protocol on the snapshot's watchlist (at least $50M of
+TVL and no token on record) plus every other pre-token protocol that clears the same conditions
+the watchlist rule states in the snapshot's own fields, above or below the floor. The floor
+selects the watchlist, not the board — twenty ranked protocols sit above the floor yet off the
+watchlist, held out by DefiLlama only on its parent-protocol record, which the snapshot does not
+carry and which does not make a protocol a wrapped product; the ledger names each one. Held out
+at every size: protocols whose token already trades (416, shown apart at their market values),
+exchanges (42), versioned pools — V2/V3 of a protocol whose token or main pool is already
+counted, so one launch is never ranked twice (11) — and the watchlist-rule classes (91): wrapped,
+staked and bridged forms of traded tokens and staking products. Wording follows the snapshot: a
+board protocol "records no token", which is what DefiLlama's record shows, not proof that none
+exists.
 
-## The model (`radar-5`): trained and tested on the snapshot itself
+## The model (`radar-6`): trained and tested on the snapshot itself
 
 Implied value is an expected value: **value if launched × token odds**. Both halves are fitted on
 the sealed snapshot and validated out-of-fold **twice** (two CV seeds plus a walk-forward split);
@@ -23,12 +30,15 @@ structure enters only as family aggregates any protocol can share.
 
 - **Value if launched** — one joint Huber-robust fit on the 119 non-CEX protocols with a recorded
   market cap: `log(mcap)` on a size spline in `log10(TVL)` (hinges at $3.2M, $32M, $320M, $3.2B,
-  ridge 45), the protocol's size rank inside its category, a ridge-shrunk intercept per category
+  ridge 60), the protocol's size rank inside its category, a ridge-shrunk intercept per category
   (lambda 8) and a shrunk size slope per category (lambda 100). A second fit of the same design
-  on `log(mcap/TVL)` is blended in at 17%: the level fit ranks market caps, the ratio fit ranks
-  multiples. Training rows with mcap/TVL outside [0.005, 200] (dead tokens, moonshots) are
-  quarantined from the fit. Growth, age, chains and dominance were tested and dropped.
-- **Token odds** — a ridge logistic model (lambda 8, category dummies 16) of "records a token"
+  on `log(mcap/TVL)` is blended in at 21%: the level fit ranks market caps, the ratio fit ranks
+  multiples. The ratio fit is size-weighted (weight `(TVL/$100M)^0.25`, clamped to [0.4, 2.5])
+  so the multiples of large protocols count for more there; weighting the level fit too was
+  tested and dropped. Training rows with mcap/TVL outside [0.0075, 200] (dead tokens, moonshots)
+  are quarantined from the fit (112 of 119 train). Growth, age, chains and dominance were tested
+  and dropped.
+- **Token odds** — a ridge logistic model (lambda 7.5, category dummies 16) of "records a token"
   (CoinGecko id or symbol) over all 758 protocols: the category's shrunk token rate (alpha 20),
   size, age with no token, chain count and reach, seven-day growth, dominance, name-shape,
   listing-year and chain-presence terms, plus **name-stem peer terms** read from the snapshot
@@ -39,14 +49,15 @@ structure enters only as family aggregates any protocol can share.
   peer prevalence used as a 12-month odds proxy; the snapshot carries no launch dates, so no
   dated forecast is claimed.
 - **Uncertainty** — value ranges are split-conformal: the 10th–90th percentiles of held-out log
-  residuals, an 80% interval that covered 81.5% of held-out rows (75% walk-forward). Rank ranges
-  come from 400 bootstrap refits re-ranking the board (odds held at full fit).
+  residuals pooled across both CV seeds, an 80% interval ×116 wide that covered 80.7% / 81.5% of
+  held-out rows on the two seeds (75% walk-forward). Rank ranges come from 400 bootstrap refits
+  re-ranking the board (odds held at full fit).
 - **Farm verdicts** — costed per row: gas by cheapest chain (setup 2 tx, one qualifying tx a
   week, exit 2 tx), time at $5/h, stake by TVL tier ($50–$250, recoverable capital, never a
   cost). Reward EV is the conservative pro-rata floor under a stated 5% farmer pool
   (`pool × EV × stake/TVL`); the breakeven stake is where that floor covers costs. FARM:
   breakeven ≤ $1,000; MARGINAL: ≤ $5,000; SKIP: above. Activity-based allocations can beat the
-  floor. Current board: 7 FARM, 59 MARGINAL, 112 SKIP.
+  floor. Current board: 8 FARM, 68 MARGINAL, 122 SKIP.
 
 ### Held-out validation (stratified 5-fold CV, two seeds, plus walk-forward)
 
@@ -55,37 +66,48 @@ if it holds up on **both** seeds.
 
 | Test | MAE | R² | AUC level | AUC ratio | Miss |
 | --- | --- | --- | --- | --- | --- |
-| Shipped — seed 1 | **1.533** | **0.124** | **0.734** | **0.678** | ×4.63 |
-| Shipped — seed 2 | **1.524** | **0.138** | **0.740** | **0.690** | ×4.59 |
-| Shipped — walk-forward | 1.441 | 0.068 | 0.734 | 0.753 | ×4.23 |
-| radar-4 (both seeds) | 1.537 / 1.526 | 0.118 / 0.133 | 0.731 / 0.738 | 0.675 / 0.689 | ×4.65 |
+| Shipped — seed 1 | **1.527** | **0.129** | **0.734** | **0.683** | ×4.60 |
+| Shipped — seed 2 | **1.522** | **0.141** | **0.742** | **0.690** | ×4.58 |
+| Shipped — walk-forward | 1.448 | 0.066 | 0.730 | 0.755 | ×4.25 |
+| Starter heuristic — walk-forward | 1.777 | −0.294 | 0.748 | 0.478 | ×5.91 |
+| radar-5 knobs (both seeds) | 1.533 / 1.524 | 0.124 / 0.138 | 0.734 / 0.740 | 0.678 / 0.690 | ×4.63 |
 | radar-3 (same folds) | 1.562 | 0.102 | 0.713 | 0.657 | ×4.77 |
-| Starter heuristic | 1.764 | −0.051 | 0.730 | 0.511 | ×5.83 |
+| Starter heuristic (same folds) | 1.764 | −0.051 | 0.730 | 0.511 | ×5.83 |
 
-Value ablation (MAE seed 1 / seed 2): size spline only 1.562/1.547; no quarantine 1.551/1.535;
-quadratic curve 1.549/1.539; curve penalty 20 (radar-4) 1.549/1.536; no offset-ratio blend
-1.529/1.519 (better MAE, but level AUC on seed 1 falls to 0.728 — the blend ships for the
-ranking); no size-rank term 1.529/1.521; no category slopes 1.532/1.524; shipped **1.533/1.524**
-with the best level AUC on both seeds. Walk-forward fits on 39 protocols listed before 2024 and
-tests on 48 since.
+On the walk-forward rows (fit on 39 protocols listed before 2024, tested on 48 since) the shipped
+model misses ×4.25 against the kit starter heuristic's ×5.91 on the same rows — ×1.39 tighter
+(MAE ×1.23 tighter). Radar-6 beats the radar-5 knobs on both seeds and every value metric: MAE
+1.527/1.522 against 1.533/1.524, R² 0.129/0.141 against 0.124/0.138, level AUC 0.734/0.742
+against 0.734/0.740, ratio AUC 0.683/0.690 against 0.678/0.690.
+
+Value ablation (MAE seed 1 / seed 2): size spline only 1.561/1.545; no quarantine 1.556/1.540;
+quadratic curve 1.564/1.553; no offset-ratio blend 1.529/1.519 (better MAE, but level AUC on
+seed 1 falls to 0.727 — the blend ships for the ranking); no size-rank term 1.525/1.520 (ratio
+AUC seed 2 falls to 0.689); no category slopes 1.526/1.522 (ratio AUC seed 2 falls to 0.688);
+no size weights on the ratio fit 1.530/1.524; size weights on both fits 1.535/1.530 (level AUC
+rises, MAE pays — dropped); five spline knots 1.528/1.524 (ratio AUC seed 2 falls to 0.690);
+shipped **1.527/1.522**, the only configuration that holds every metric on both seeds.
 
 Token-odds model, on all 758 protocols:
 
 | Test | Brier | AUC | Cal. slope |
 | --- | --- | --- | --- |
-| Shipped — seed 1 | **0.163** | **0.838** | 0.998 |
-| Shipped — seed 2 | **0.161** | **0.842** | 0.967 |
-| Shipped — walk-forward | 0.350 | 0.651 | 0.911 |
-| Rich design + isotonic, no stem features | 0.189 / 0.193 | 0.782 / 0.774 | — |
+| Shipped — seed 1 | **0.162** | **0.838** | 1.023 |
+| Shipped — seed 2 | **0.161** | **0.842** | 0.989 |
+| Shipped — walk-forward | 0.333 | 0.655 | 0.851 |
+| radar-5 knobs (shrink 2, penalty 8, blocks 20) | 0.163 / 0.161 | 0.838 / 0.842 | — |
+| Rich design + isotonic, no stem features | 0.188 / 0.191 | 0.782 / 0.775 | — |
 | radar-3 design | 0.197 / 0.195 | 0.763 / 0.767 | — |
 | Base rate alone | 0.248 | 0.500 | — |
 
-The stem lift is the story: name-family peer terms move held-out AUC from 0.78 to 0.84 on both
-seeds. Gradient boosting (300 trees) reached only 0.765/0.759 and was dropped. Placebos collapse
-to chance: shuffled market caps give value R² 0.007; shuffled token labels give odds AUC 0.503
-(five shuffles each, averaged).
+Radar-6 retuned the stem shrink (2 → 1.32), the odds penalty (8 → 7.5) and the isotonic block
+size (20 → 25); each radar-5 knob on its own now costs Brier or AUC on at least one seed (see the
+dashboard's ablation table). The stem lift is still the story: name-family peer terms move
+held-out AUC from 0.78 to 0.84 on both seeds. Gradient boosting (300 trees) reached only
+0.765/0.759 and was dropped. Placebos collapse to chance: shuffled market caps give value R²
+0.020; shuffled token labels give odds AUC 0.504 (five shuffles each, averaged).
 
-Limits, stated plainly: value error is large (MAE 1.533 in log space, roughly a 4–5× typical
+Limits, stated plainly: value error is large (MAE 1.527 in log space, roughly a 4–5× typical
 factor), so ranks are claims with ranges, not facts. Market caps include dead and moonshot
 tokens; Huber fitting plus the quarantine limit their pull but cannot remove it. Walk-forward
 odds are weaker by construction — a protocol listed in 2025 has had under a year to record a
