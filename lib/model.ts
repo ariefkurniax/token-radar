@@ -85,7 +85,7 @@ export interface SnapshotProtocol {
 }
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-6';
+export const MODEL_VERSION = 'radar-7';
 
 /** Cap on early-radar rows beyond the watchlist, by implied value; set above the rankable count so every rankable protocol is carried. */
 export const EARLY_LIMIT = 220;
@@ -102,11 +102,11 @@ export interface FarmStep {
 
 /** What would have to change for a row's verdict to reach FARM, each lever on its own. */
 export interface VerdictFlip {
-  /** Farmer-pool share (percent) at which the breakeven stake reaches $1,000. */
+  /** Farmer-pool share (percent) at which the hurdle breakeven stake reaches $1,000. */
   pool_pct_needed: number | null;
-  /** Token odds at which the breakeven stake reaches $1,000, at the assumed 5% pool. */
+  /** Token odds at which the hurdle breakeven stake reaches $1,000, at the assumed 5% pool. */
   odds_needed: number | null;
-  /** How many times larger value-if-launched would have to be for the breakeven to reach $1,000. */
+  /** How many times larger value-if-launched would have to be for the hurdle breakeven to reach $1,000. */
   value_multiplier_needed: number | null;
 }
 
@@ -127,6 +127,13 @@ export interface FarmEconomics {
   net_ev_usd: number;
   net_per_hour_usd: number;
   breakeven_stake_usd: number | null;
+  hold_days: number;
+  hurdle_rate_pct: number;
+  hurdle_cost_usd: number;
+  net_after_hurdle_usd: number;
+  net_per_hour_at_1000_usd: number;
+  hurdle_breakeven_stake_usd: number | null;
+  clears_hurdle: boolean;
   verdict: 'FARM' | 'MARGINAL' | 'SKIP';
   flip: VerdictFlip;
 }
@@ -153,6 +160,7 @@ export interface ModelBreakdown {
   ev_p10_usd: number;
   ev_p90_usd: number;
   rank_p10: number;
+  rank_p50: number;
   rank_p90: number;
   farm: FarmEconomics;
 }
@@ -201,6 +209,7 @@ export interface RadarRow {
   ev_p10_usd: number;
   ev_p90_usd: number;
   rank_p10: number;
+  rank_p50: number;
   rank_p90: number;
   farm: FarmEconomics;
 }
@@ -293,6 +302,10 @@ export interface Validation {
   value_walkforward_starter: ValueMetrics;
   value_walkforward_multiple: number;
   value_walkforward_mae_multiple: number;
+  /** The naive baseline on the same walk-forward rows: the train median log market cap predicted for every test row. */
+  value_walkforward_naive: ValueMetrics;
+  value_walkforward_naive_multiple: number;
+  value_walkforward_naive_mae_multiple: number;
   value_starter: ValueMetrics;
   value_radar2: ValueMetrics;
   value_radar3: ValueMetrics;
@@ -1679,6 +1692,13 @@ export function crossValidate(snapshot: Snapshot, ctx: FeatureContext): Validati
   const walkforwardStarter = valueMetrics(wf.test, starterPred);
   const walkforwardMultiple = round4(walkforwardStarter.miss_mean / walkforward.miss_mean);
   const walkforwardMaeMultiple = round4(walkforwardStarter.mae_log / walkforward.mae_log);
+  // The naive baseline on the same walk-forward rows: the train median log market cap
+  // predicted for every test row — no size curve, no category, no TVL at all.
+  const wfTestSlugs = new Set(wf.test.map((r) => r.p.slug));
+  const naiveLevel = median(rows.filter((r) => !wfTestSlugs.has(r.p.slug) && r.p.listed_at !== null && r.p.listed_at < '2024-01-01').map((r) => r.y));
+  const walkforwardNaive = valueMetrics(wf.test, new Map(wf.test.map((r) => [r.p.slug, naiveLevel])));
+  const walkforwardNaiveMultiple = round4(walkforwardNaive.miss_mean / walkforward.miss_mean);
+  const walkforwardNaiveMaeMultiple = round4(walkforwardNaive.mae_log / walkforward.mae_log);
   const radar2Pred = new Map(rows.map((r) => [r.p.slug, Math.log(radar2Implied(r.p, snapshot.as_of, ctx.leaders))]));
   const radar3Pred = new Map<string, number>();
   {
@@ -1869,6 +1889,9 @@ export function crossValidate(snapshot: Snapshot, ctx: FeatureContext): Validati
     value_walkforward_starter: walkforwardStarter,
     value_walkforward_multiple: walkforwardMultiple,
     value_walkforward_mae_multiple: walkforwardMaeMultiple,
+    value_walkforward_naive: walkforwardNaive,
+    value_walkforward_naive_multiple: walkforwardNaiveMultiple,
+    value_walkforward_naive_mae_multiple: walkforwardNaiveMaeMultiple,
     value_starter: valueMetrics(rows, starterPred),
     value_radar2: valueMetrics(rows, radar2Pred),
     value_radar3: valueMetrics(rows, radar3Pred),
@@ -1980,7 +2003,7 @@ function scoreWith(value: ValueModel, odds: OddsModel, p: SnapshotProtocol, f: F
 
 /**
  * Bootstrap rank ranges: resample the value training rows with replacement (fixed seed), refit,
- * re-score and re-rank the board candidates; each row keeps its 10th-90th percentile rank.
+ * re-score and re-rank the board candidates; each row keeps its 10th, 50th and 90th percentile rank.
  * Odds stay at their full fit: the resampled uncertainty shown is the value model's, stated as
  * such. Value and EV ranges come from the conformal interval instead.
  */
@@ -1988,7 +2011,7 @@ function bootstrapRanges(
   train: ValueRow[],
   odds: OddsModel,
   candidates: Array<{ p: SnapshotProtocol; f: Features }>,
-): Map<string, { rankP10: number; rankP90: number; evP10: number; evP90: number; valueP10: number; valueP90: number }> {
+): Map<string, { rankP10: number; rankP50: number; rankP90: number; evP10: number; evP90: number; valueP10: number; valueP90: number }> {
   const rand = rng(777001);
   const ranks = new Map<string, number[]>();
   const evs = new Map<string, number[]>();
@@ -2015,10 +2038,11 @@ function bootstrapRanges(
     const s = values.slice().sort((a, z) => a - z);
     return s[clamp(Math.floor(q * s.length), 0, s.length - 1)]!;
   };
-  const out = new Map<string, { rankP10: number; rankP90: number; evP10: number; evP90: number; valueP10: number; valueP90: number }>();
+  const out = new Map<string, { rankP10: number; rankP50: number; rankP90: number; evP10: number; evP90: number; valueP10: number; valueP90: number }>();
   for (const c of candidates) {
     out.set(c.p.slug, {
       rankP10: pct(ranks.get(c.p.slug)!, 0.1),
+      rankP50: pct(ranks.get(c.p.slug)!, 0.5),
       rankP90: pct(ranks.get(c.p.slug)!, 0.9),
       evP10: Math.max(1, Math.round(pct(evs.get(c.p.slug)!, 0.1))),
       evP90: Math.max(1, Math.round(pct(evs.get(c.p.slug)!, 0.9))),
@@ -2106,17 +2130,23 @@ function holdWindowFor(age: number | null): number {
 export const FARM_POOL_PCT = 5;
 /** Time is costed at $5 an hour, stated wherever a verdict is shown. */
 export const TIME_RATE_USD = 5;
-/** A verdict reaches FARM when its breakeven stake is at or under this many dollars. */
+/** A verdict reaches FARM when its hurdle breakeven stake is at or under this many dollars. */
 export const FARM_BREAKEVEN_USD = 1000;
+/** The stake is charged a risk-free T-bill return over the hold window: 4% a year, stated wherever a verdict is shown. */
+export const TBILL_RATE_PCT = 4;
+/** Net-per-hour is also stated at this reference stake, the capital the FARM line is drawn at. */
+export const REFERENCE_STAKE_USD = 1000;
 
 /**
  * The verdict's arithmetic. Costs: gas for setup (2 tx), one qualifying tx a week, exit (2 tx),
  * plus time at $5/h; the stake itself is recoverable capital, shown separately, never a cost.
  * Reward EV is the conservative pro-rata floor: pool x EV x stake/TVL. The breakeven stake is
- * the capital at which that floor exactly covers costs. FARM: breakeven at or under $1,000;
+ * the capital at which that floor exactly covers costs; the hurdle breakeven stake also charges
+ * the stake a 4%/yr T-bill return over the hold window, so a farm only counts as clearing when
+ * it beats leaving the capital in risk-free bills. FARM: hurdle breakeven at or under $1,000;
  * MARGINAL: at or under $5,000; SKIP: above that — capital-heavy at this TVL. The flip figures
- * solve the same equation for one lever at a time: the pool share, the token odds, or the value
- * multiple that would pull the breakeven down to $1,000.
+ * solve the hurdle equation for one lever at a time: the pool share, the token odds, or the
+ * value multiple that would pull the hurdle breakeven down to $1,000.
  */
 export function farmEconomics(p: SnapshotProtocol, age: number | null, ev: number, odds: number): FarmEconomics {
   const { gasUsd } = cheapestChain(p);
@@ -2135,14 +2165,20 @@ export function farmEconomics(p: SnapshotProtocol, age: number | null, ev: numbe
   const rewardEv = (FARM_POOL_PCT / 100) * ev * (stake / tvl);
   const perDollar = (FARM_POOL_PCT / 100) * ev / tvl;
   const breakeven = perDollar > 0 ? totalCost / perDollar : null;
+  const hurdlePerDollar = (TBILL_RATE_PCT / 100) * (hold / 365);
+  const hurdleCost = stake * hurdlePerDollar;
+  const hurdleBreakeven = perDollar > hurdlePerDollar ? totalCost / (perDollar - hurdlePerDollar) : null;
   const verdict: FarmEconomics['verdict'] =
-    breakeven !== null && breakeven <= FARM_BREAKEVEN_USD ? 'FARM' : breakeven !== null && breakeven <= 5000 ? 'MARGINAL' : 'SKIP';
-  const flip: VerdictFlip = breakeven === null
+    hurdleBreakeven !== null && hurdleBreakeven <= FARM_BREAKEVEN_USD ? 'FARM' : hurdleBreakeven !== null && hurdleBreakeven <= 5000 ? 'MARGINAL' : 'SKIP';
+  // The flip scale k multiplies perDollar (pool, odds and value each scale it linearly);
+  // k solves totalCost / (k x perDollar - hurdlePerDollar) = $1,000.
+  const flipK = perDollar > 0 ? (totalCost / FARM_BREAKEVEN_USD + hurdlePerDollar) / perDollar : null;
+  const flip: VerdictFlip = flipK === null
     ? { pool_pct_needed: null, odds_needed: null, value_multiplier_needed: null }
     : {
-        pool_pct_needed: round4((FARM_POOL_PCT * breakeven) / FARM_BREAKEVEN_USD),
-        odds_needed: odds > 0 ? round4((odds * breakeven) / FARM_BREAKEVEN_USD) : null,
-        value_multiplier_needed: round4(breakeven / FARM_BREAKEVEN_USD),
+        pool_pct_needed: round4(FARM_POOL_PCT * flipK),
+        odds_needed: odds > 0 ? round4(odds * flipK) : null,
+        value_multiplier_needed: round4(flipK),
       };
   return {
     stake_usd: stake,
@@ -2160,6 +2196,13 @@ export function farmEconomics(p: SnapshotProtocol, age: number | null, ev: numbe
     net_ev_usd: round4(rewardEv - totalCost),
     net_per_hour_usd: round4((rewardEv - totalCost) / timeHours),
     breakeven_stake_usd: breakeven === null ? null : Math.round(breakeven),
+    hold_days: hold,
+    hurdle_rate_pct: TBILL_RATE_PCT,
+    hurdle_cost_usd: round4(hurdleCost),
+    net_after_hurdle_usd: round4(rewardEv - totalCost - hurdleCost),
+    net_per_hour_at_1000_usd: round4((perDollar * REFERENCE_STAKE_USD - totalCost) / timeHours),
+    hurdle_breakeven_stake_usd: hurdleBreakeven === null ? null : Math.round(hurdleBreakeven),
+    clears_hurdle: hurdleBreakeven !== null && hurdleBreakeven <= FARM_BREAKEVEN_USD,
     verdict,
     flip,
   };
@@ -2191,26 +2234,26 @@ interface ActionRule {
  * protocol's main step. Every rule is a shape of protocol, never a name.
  */
 const ACTION_RULES: ActionRule[] = [
-  { match: hasAny('lend', 'cdp', 'collateral'), write: (n, c, ch) => `Lend $${c} in USDC on ${n} over ${ch} and leave the supply working.` },
-  { match: hasAny('dex'), write: (n, c, ch) => `Add $${c} of liquidity to ${n}'s deepest pool on ${ch} and leave it earning fees.` },
-  { match: hasAny('yield'), write: (n, c, ch) => `Put $${c} of USDC into ${n}'s largest yield vault on ${ch} and hold the vault shares.` },
-  { match: hasAny('bridge'), write: (n, c, ch) => `Move $${c} of USDC to ${ch} using ${n}, then put the bridged funds to work in its app.` },
-  { match: hasAny('liquid staking', 'staking pool', 'restak'), write: (n, c, ch) => `Stake $${c} of the chain's staking asset via ${n} on ${ch} and hold on to the receipt token.` },
-  { match: hasAny('perpetual', 'derivative', 'basis trading'), write: (n, c, ch) => `Post $${c} of USDC as margin on ${n} and open a single small hedged position.` },
-  { match: hasAny('prediction'), write: (n, c, ch) => `Top up $${c} and take one position in a market on ${n}.` },
-  { match: hasAny('curator', 'allocator'), write: (n, c, ch) => `Place $${c} into a ${n} vault on ${ch} and keep the vault shares.` },
-  { match: hasAny('stable'), write: (n, c, ch) => `Mint or hold $${c} of the stable asset through ${n} on ${ch}.` },
-  { match: hasAny('rwa'), write: (n, c, ch) => `Mint $${c} of the protocol's yield-bearing asset on ${ch} and keep holding it.` },
-  { match: hasAny('insurance'), write: (n, c, ch) => `Buy $${c} of coverage from ${n} on ${ch} and keep the policy active.` },
-  { match: isExactly('chain'), write: (n, c, _ch) => `Bridge $${c} of USDC onto ${n} and try its flagship app once.` },
-  { match: hasAny('payment'), write: (n, c, ch) => `Route $${c} through ${n}'s payment rails on ${ch} and save the receipt.` },
-  { match: hasAny('governance'), write: (n, c, ch) => `Put $${c} into ${n}'s governance vault on ${ch} and cast a vote.` },
-  { match: hasAny('cedefi'), write: (n, c, ch) => `Place $${c} into ${n}'s CeDeFi vault on ${ch} and keep the shares.` },
+  { match: hasAny('lend', 'cdp', 'collateral'), write: (n, c, ch) => `Lend $${c} USDC on ${n} over ${ch}; leave it working.` },
+  { match: hasAny('dex'), write: (n, c, ch) => `Add $${c} liquidity to ${n}'s deepest pool on ${ch}; leave it earning.` },
+  { match: hasAny('yield'), write: (n, c, ch) => `Put $${c} USDC into ${n}'s largest vault on ${ch}; hold the shares.` },
+  { match: hasAny('bridge'), write: (n, c, ch) => `Bridge $${c} USDC to ${ch} via ${n}, then use the funds in its app.` },
+  { match: hasAny('liquid staking', 'staking pool', 'restak'), write: (n, c, ch) => `Stake $${c} of the chain asset via ${n} on ${ch}; hold the receipt.` },
+  { match: hasAny('perpetual', 'derivative', 'basis trading'), write: (n, c, ch) => `Post $${c} USDC margin on ${n}; open one small hedged position.` },
+  { match: hasAny('prediction'), write: (n, c, ch) => `Take one $${c} position in a market on ${n}.` },
+  { match: hasAny('curator', 'allocator'), write: (n, c, ch) => `Place $${c} in a ${n} vault on ${ch}; keep the shares.` },
+  { match: hasAny('stable'), write: (n, c, ch) => `Mint or hold $${c} of stable asset via ${n} on ${ch}.` },
+  { match: hasAny('rwa'), write: (n, c, ch) => `Mint $${c} of its yield asset on ${ch} and hold it.` },
+  { match: hasAny('insurance'), write: (n, c, ch) => `Buy $${c} coverage from ${n} on ${ch}; keep it active.` },
+  { match: isExactly('chain'), write: (n, c, _ch) => `Bridge $${c} USDC onto ${n}; try its flagship app.` },
+  { match: hasAny('payment'), write: (n, c, ch) => `Route $${c} through ${n} on ${ch}; save the receipt.` },
+  { match: hasAny('governance'), write: (n, c, ch) => `Put $${c} in ${n}'s governance vault on ${ch}; cast a vote.` },
+  { match: hasAny('cedefi'), write: (n, c, ch) => `Place $${c} in ${n}'s CeDeFi vault on ${ch}; keep the shares.` },
 ];
 
 /** The fallback action for a category no rule fits. */
 const DEFAULT_ACTION = (n: string, c: number, ch: string): string =>
-  `Deposit $${c} of USDC into ${n} on ${ch} and leave the position open.`;
+  `Deposit $${c} USDC into ${n} on ${ch}; leave it open.`;
 
 /** One rule of a text playbook: which categories it fits, and the line it gives. */
 interface TextRule {
@@ -2220,19 +2263,19 @@ interface TextRule {
 
 /** The weekly playbook: what keeps a position looking alive, fitted to the category. */
 const WEEKLY_RULES: TextRule[] = [
-  { match: hasAny('lend', 'cdp', 'collateral'), text: 'Borrow a little against the supply each week and pay it back, so the position keeps showing activity.' },
-  { match: hasAny('dex'), text: 'Run one swap through the protocol every week, either way, and leave the liquidity where it is.' },
-  { match: hasAny('staking', 'restak'), text: 'Claim or compound the staking rewards weekly so the wallet never goes quiet.' },
-  { match: hasAny('bridge'), text: 'Send a small bridge transfer each week and switch direction, so the route stays warm.' },
-  { match: hasAny('governance'), text: 'Vote on a proposal weekly, or delegate your vote and confirm it landed.' },
-  { match: hasAny('perpetual', 'derivative', 'basis trading'), text: 'Rebalance the hedge once a week and keep margin comfortably above liquidation.' },
+  { match: hasAny('lend', 'cdp', 'collateral'), text: 'Borrow a little against the supply weekly and repay it, keeping activity visible.' },
+  { match: hasAny('dex'), text: 'Swap once weekly, either way; leave the liquidity in place.' },
+  { match: hasAny('staking', 'restak'), text: 'Claim or compound rewards weekly so the wallet stays active.' },
+  { match: hasAny('bridge'), text: 'Bridge a small amount weekly, alternating direction.' },
+  { match: hasAny('governance'), text: 'Vote weekly, or delegate and confirm it landed.' },
+  { match: hasAny('perpetual', 'derivative', 'basis trading'), text: 'Rebalance the hedge weekly; keep margin well above liquidation.' },
 ];
 
 /** The exit playbook: how to unwind without leaving value behind, fitted to the category. */
 const EXIT_RULES: TextRule[] = [
-  { match: hasAny('staking', 'restak'), text: 'To unwind, begin the unstake first: the cooldown has to finish before the funds come back.' },
-  { match: hasAny('lend', 'cdp', 'collateral'), text: 'To unwind, clear any borrow first, then pull the supply out in two parts.' },
-  { match: hasAny('dex', 'yield'), text: 'To unwind, exit in two parts a week apart so a single exit never moves the pool.' },
+  { match: hasAny('staking', 'restak'), text: 'To unwind, unstake first: the cooldown must finish before funds return.' },
+  { match: hasAny('lend', 'cdp', 'collateral'), text: 'To unwind, clear borrows first, then withdraw in two parts.' },
+  { match: hasAny('dex', 'yield'), text: 'To unwind, exit in two parts a week apart.' },
 ];
 
 /** The first matching rule's text, or the fallback when none matches. */
@@ -2256,7 +2299,7 @@ function actionText(p: SnapshotProtocol, capital: number, chain: string): string
 export function formatStep(step: FarmStep): string {
   const joined = step.text + ' Cost: ' + step.cost + '. Time: ' + step.time + '.';
   if (joined.length > 600) return joined.slice(0, 596) + '...';
-  if (joined.length < 20) return joined + ' Keep the position open and check the protocol page.';
+  if (joined.length < 20) return joined + ' Keep it open and check the protocol page.';
   return joined;
 }
 
@@ -2280,46 +2323,46 @@ export function farmPlan(p: SnapshotProtocol, age: number | null, econ: FarmEcon
   const capital = econ.stake_usd;
   const hold = holdWindowFor(age);
   const category = (p.category ?? '').toLowerCase();
-  const breakeven = econ.breakeven_stake_usd === null ? 'no stake breaks even' : `breakeven stake ${fmtUsd(econ.breakeven_stake_usd)}`;
+  const breakeven = econ.hurdle_breakeven_stake_usd === null ? 'no stake clears the T-bill hurdle' : `hurdle breakeven stake ${fmtUsd(econ.hurdle_breakeven_stake_usd)}`;
   const flipLine = econ.verdict === 'FARM'
-    ? 'It already clears the FARM line at the assumed 5% pool.'
+    ? 'It clears the FARM line and the 4%/yr T-bill hurdle at the assumed 5% pool.'
     : econ.flip.pool_pct_needed === null
       ? 'No farmer-pool share flips this to FARM at this TVL.'
-      : `It flips to FARM if the farmer pool reaches ${econ.flip.pool_pct_needed.toFixed(1)}% (5% assumed), or token odds reach ${econ.flip.odds_needed === null ? 'certainty' : `${Math.round(econ.flip.odds_needed * 100)}%`}.`;
+      : `It flips to FARM if the farmer pool reaches ${econ.flip.pool_pct_needed.toFixed(1)}% (5% assumed), or token odds reach ${econ.flip.odds_needed === null || econ.flip.odds_needed > 1 ? 'certainty' : `${Math.round(econ.flip.odds_needed * 100)}%`}.`;
   return [
     {
-      text: 'Open a separate wallet just for this farm, fund it only with what you plan to put in, and store its recovery phrase somewhere offline.',
-      cost: 'less than $3 in gas for the first transaction',
+      text: 'Open a separate wallet for this farm, fund only what you plan to put in, store the recovery phrase offline.',
+      cost: 'under $3 gas for the first transaction',
       time: '5 minutes',
     },
     {
       text: actionText(p, capital, chain),
-      cost: `$${capital} of capital plus ${gas}`,
+      cost: `$${capital} capital + ${gas}`,
       time: 'roughly 15 minutes of setup',
     },
     {
-      text: playbookText(WEEKLY_RULES, category, 'Do one qualifying action per week — a deposit, a borrow, a swap or a vote.'),
-      cost: `roughly $${econ.gas_per_tx_usd} in gas per week on ${chain}`,
+      text: playbookText(WEEKLY_RULES, category, 'Do one qualifying action weekly — deposit, borrow, swap or vote.'),
+      cost: `about $${econ.gas_per_tx_usd}/week gas on ${chain}`,
       time: '10 minutes each week',
     },
     {
-      text: `Keep the position open for at least ${hold} days so your activity lands in more than one snapshot.`,
+      text: `Keep the position open ${hold}+ days so activity lands in more than one snapshot.`,
       cost: `your $${capital} stays locked in the position`,
       time: `${hold} days`,
     },
     {
-      text: `Verdict ${econ.verdict}: cost waterfall ${fmtUsd(econ.gas_setup_usd)} setup gas + ${fmtUsd(econ.gas_weekly_usd)} weekly gas + ${fmtUsd(econ.gas_exit_usd)} exit gas + ${fmtUsd(econ.time_cost_usd)} time (${econ.time_hours.toFixed(1)}h at $5/h) = ${fmtUsd(econ.total_cost_usd)} all-in; pro-rata reward EV ${fmtUsd(econ.reward_ev_usd)} at $${capital} under a ${econ.pool_pct}% farmer pool, net ${fmtSignedUsd(econ.net_ev_usd)} (${fmtSignedUsd(econ.net_per_hour_usd)}/h); ${breakeven}. ${flipLine} Activity-based allocations can beat this floor.`,
+      text: `Verdict ${econ.verdict}: waterfall ${fmtUsd(econ.gas_setup_usd)} setup + ${fmtUsd(econ.gas_weekly_usd)} weekly + ${fmtUsd(econ.gas_exit_usd)} exit gas + ${fmtUsd(econ.time_cost_usd)} time (${econ.time_hours.toFixed(1)}h at $5/h) = ${fmtUsd(econ.total_cost_usd)} all-in; reward EV ${fmtUsd(econ.reward_ev_usd)} at $${capital} under a ${econ.pool_pct}% pool, net ${fmtSignedUsd(econ.net_ev_usd)} (${fmtSignedUsd(econ.net_per_hour_usd)}/h, ${fmtSignedUsd(econ.net_per_hour_at_1000_usd)}/h at a $1,000 stake); ${breakeven}. ${flipLine} Activity allocations can beat this floor.`,
       cost: `${fmtUsd(econ.total_cost_usd)} all-in, stake recoverable`,
       time: `${hold} days end to end`,
     },
     {
-      text: `Before withdrawing, check the protocol's own points or rewards page and only ever claim through the link it publishes.`,
-      cost: 'checking costs nothing; never pay anyone to claim',
+      text: `Before withdrawing, check the protocol's points page; claim only through its own link.`,
+      cost: 'free to check; never pay to claim',
       time: '10 minutes',
     },
     {
-      text: `Keep a farm log of the wallet, the dates and every transaction, so you can repeat the position or unwind it cleanly. ${playbookText(EXIT_RULES, category, 'To unwind, withdraw in two parts a week apart so a single exit never moves the position.')}`,
-      cost: 'just the time to keep the log',
+      text: `Keep a farm log — wallet, dates, transactions — to repeat or unwind cleanly. ${playbookText(EXIT_RULES, category, 'To unwind, withdraw in two parts a week apart.')}`,
+      cost: 'just log-keeping time',
       time: '5 minutes',
     },
   ];
@@ -2407,6 +2450,7 @@ export function assembleBoard(snapshot: Snapshot): { board: BoardRow[]; fitted: 
         ev_p10_usd: confEvP10,
         ev_p90_usd: confEvP90,
         rank_p10: range.rankP10,
+        rank_p50: range.rankP50,
         rank_p90: range.rankP90,
         farm: econ,
       },
@@ -2552,6 +2596,7 @@ export function compactRow(row: BoardRow): RadarRow {
     ev_p10_usd: model.ev_p10_usd,
     ev_p90_usd: model.ev_p90_usd,
     rank_p10: model.rank_p10,
+    rank_p50: model.rank_p50,
     rank_p90: model.rank_p90,
     farm: model.farm,
   };
